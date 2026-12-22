@@ -1,0 +1,439 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+# Ветка dev — рабочая: выполняются проверки безопасности, тесты, сборка и E2E,
+# но образ не публикуется и деплой не запускается.
+# Ветка main — релизная: после всех проверок образ публикуется в GHCR
+# с тегом sha-<short_sha>, затем разворачивается на удалённом сервере через Ansible.
+# Pull request проходит тот же набор проверок и сборку образа без публикации и деплоя.
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  APP_DOMAIN: lekko8.ydf-studio.com
+  APP_DIR: /opt/apps/lekko8
+
+jobs:
+  # ---------------------------------------------------------------- Безопасность
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: go
+          queries: security-extended
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v4
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:go
+
+  sca:
+    name: SCA (Trivy filesystem)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Scan Go dependencies with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: sarif
+          output: trivy-fs.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Upload Trivy filesystem SARIF
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Upload Trivy filesystem report artifact
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-fs-report
+          path: trivy-fs.sarif
+          if-no-files-found: warn
+
+  secrets:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks
+        run: |
+          set -euo pipefail
+          VERSION=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Run Gitleaks
+        run: |
+          set -euo pipefail
+          gitleaks detect \
+            --source . \
+            --redact \
+            --verbose \
+            --report-format sarif \
+            --report-path gitleaks.sarif \
+            --exit-code 1
+
+      - name: Upload Gitleaks SARIF
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - name: Upload Gitleaks report artifact
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: warn
+
+  # ------------------------------------------------------------------- Тесты
+
+  test:
+    # Имя job должно совпадать с обязательной проверкой Test в ruleset ветки main.
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Format check
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Эти файлы не отформатированы (gofmt):"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run unit tests with coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -shuffle=on -count=1 -covermode=atomic \
+            -coverprofile=coverage.out -v ./... 2>&1 | tee unit-tests.log
+          go tool cover -func=coverage.out | tee coverage-summary.txt
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-reports
+          path: |
+            unit-tests.log
+            coverage.out
+            coverage-summary.txt
+          if-no-files-found: warn
+
+  # ------------------------------------------------- Сборка, E2E и публикация
+
+  build:
+    # Имя job должно совпадать с обязательной проверкой Build image в ruleset ветки main.
+    name: Build image
+    runs-on: ubuntu-latest
+    needs: [sast, sca, secrets, test]
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute image name and version tag
+        id: vars
+        run: |
+          set -euo pipefail
+          repo="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${repo}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build image (loaded locally for E2E)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.vars.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start built image for E2E
+        run: |
+          set -euo pipefail
+          docker rm -f plant-e2e >/dev/null 2>&1 || true
+          docker run -d --name plant-e2e \
+            -p 18088:8080 \
+            -e HTTP_ADDR=:8080 \
+            "${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}"
+
+      - name: Run E2E API scenario
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/e2e.py http://127.0.0.1:18088 | tee e2e-report.txt
+
+      - name: Show container logs on E2E failure
+        if: failure()
+        run: docker logs plant-e2e || true
+
+      - name: Stop E2E container
+        if: always()
+        run: docker rm -f plant-e2e >/dev/null 2>&1 || true
+
+      - name: Upload E2E report
+        if: always() && hashFiles('e2e-report.txt') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-report
+          path: e2e-report.txt
+          if-no-files-found: warn
+
+      - name: Scan built image with Trivy (informational)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.tag }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy image SARIF
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Upload Trivy image report artifact
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-image-report
+          path: trivy-image.sarif
+          if-no-files-found: warn
+
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${{ steps.meta.outputs.tags }}" | while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "Pushing ${tag}"
+            docker push "${tag}"
+          done
+
+  # --------------------------------------------------------- Деплой (Ansible)
+
+  deploy:
+    name: Deploy via Ansible
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute deploy parameters
+        id: vars
+        run: |
+          set -euo pipefail
+          repo="$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          echo "repository=${repo}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Ansible
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --upgrade pip
+          python3 -m pip install --user "ansible-core>=2.17"
+          export PATH="$HOME/.local/bin:$PATH"
+          ansible-playbook --version | head -1
+
+      - name: Configure SSH access
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          PORT="${SSH_PORT:-22}"
+          if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          else
+            ssh-keyscan -p "$PORT" -H "$SSH_HOST" > "$HOME/.ssh/known_hosts"
+          fi
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Create temporary inventory
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          PORT="${SSH_PORT:-22}"
+          cat > "$RUNNER_TEMP/inventory.ini" <<EOF
+          [plant]
+          plant_server ansible_host=${SSH_HOST} ansible_user=${SSH_USER} ansible_port=${PORT} ansible_python_interpreter=auto_silent
+          EOF
+
+      - name: Deploy with Ansible
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_IMAGE_REPOSITORY: ${{ steps.vars.outputs.repository }}
+          APP_IMAGE_TAG: ${{ steps.vars.outputs.tag }}
+          REGISTRY_USERNAME: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+            -i "$RUNNER_TEMP/inventory.ini" \
+            --private-key "$HOME/.ssh/deploy_key" \
+            ansible/playbook.yml \
+            -e "app_dir=${APP_DIR}" \
+            -e "app_image_repository=${APP_IMAGE_REPOSITORY}" \
+            -e "app_image_tag=${APP_IMAGE_TAG}" \
+            -e "registry_username=${REGISTRY_USERNAME}" \
+            | tee ansible-deploy.log
+
+      - name: Verify deployed application through public domain
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/e2e.py "https://${APP_DOMAIN}" | tee deployed-e2e-report.txt
+
+      - name: Re-run Ansible and verify idempotency
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_IMAGE_REPOSITORY: ${{ steps.vars.outputs.repository }}
+          APP_IMAGE_TAG: ${{ steps.vars.outputs.tag }}
+          REGISTRY_USERNAME: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+            -i "$RUNNER_TEMP/inventory.ini" \
+            --private-key "$HOME/.ssh/deploy_key" \
+            ansible/playbook.yml \
+            -e "app_dir=${APP_DIR}" \
+            -e "app_image_repository=${APP_IMAGE_REPOSITORY}" \
+            -e "app_image_tag=${APP_IMAGE_TAG}" \
+            -e "registry_username=${REGISTRY_USERNAME}" \
+            | tee ansible-rerun.log
+
+          if ! grep -Eq 'changed=0' ansible-rerun.log; then
+            echo "::error::Повторный запуск Ansible не идемпотентен: ожидалось changed=0"
+            exit 1
+          fi
+
+      - name: Upload deployment reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-reports
+          path: |
+            ansible-deploy.log
+            ansible-rerun.log
+            deployed-e2e-report.txt
+          if-no-files-found: warn

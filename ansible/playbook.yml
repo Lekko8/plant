@@ -1,0 +1,68 @@
+---
+- name: Deploy online herbarium demo to VPS
+  hosts: plant
+  become: false
+  gather_facts: false
+
+  vars:
+    app_project_name: lekko8
+    app_service_name: lekko8-app
+    app_dir: /opt/apps/lekko8
+    app_network: proxy
+    app_internal_port: "8080"
+    app_image_registry: ghcr.io
+    # Передаются из workflow через -e; значения по умолчанию нужны для ручного запуска.
+    app_image_repository: "lekko8/plant"
+    app_image_tag: "1.0.0-demo"
+    app_image: "{{ app_image_registry }}/{{ app_image_repository }}:{{ app_image_tag }}"
+    registry_username: "github"
+
+  tasks:
+    - name: Ensure application directory exists
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+
+    - name: Log in to container registry
+      ansible.builtin.command:
+        cmd: "docker login {{ app_image_registry }} -u {{ registry_username | quote }} --password-stdin"
+        stdin: "{{ lookup('env', 'GHCR_TOKEN') }}"
+      no_log: true
+      changed_when: false
+      when: lookup('env', 'GHCR_TOKEN') | length > 0
+
+    - name: Render compose.yml for the application
+      ansible.builtin.template:
+        src: templates/compose.yml.j2
+        dest: "{{ app_dir }}/compose.yml"
+        mode: "0644"
+
+    - name: Apply compose project
+      ansible.builtin.command:
+        cmd: "docker compose -f {{ (app_dir ~ '/compose.yml') | quote }} up -d --remove-orphans"
+        chdir: "{{ app_dir }}"
+      register: plant_compose_up
+      changed_when: >-
+        'Created' in (plant_compose_up.stdout ~ plant_compose_up.stderr) or
+        'Recreated' in (plant_compose_up.stdout ~ plant_compose_up.stderr) or
+        'Started' in (plant_compose_up.stdout ~ plant_compose_up.stderr)
+
+    - name: Wait for application to respond inside its container
+      ansible.builtin.command:
+        cmd: >-
+          docker compose -f {{ (app_dir ~ '/compose.yml') | quote }}
+          exec -T {{ app_service_name | quote }}
+          wget -qO- http://127.0.0.1:{{ app_internal_port }}/ping
+        chdir: "{{ app_dir }}"
+      register: plant_health
+      until: plant_health.rc == 0
+      retries: 15
+      delay: 2
+      changed_when: false
+
+    - name: Verify health response
+      ansible.builtin.assert:
+        that:
+          - "'ok' in plant_health.stdout"
+        success_msg: "{{ app_service_name }} развёрнут и отвечает status=ok"
+      changed_when: false
