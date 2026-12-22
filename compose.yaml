@@ -2,32 +2,17 @@ name: plant
 
 services:
   app:
-    image: ghcr.io/lekko8/plant:latest
+    image: ghcr.io/lekko8/plant:${IMAGE_TAG:-latest}
     restart: unless-stopped
     build: .
     environment:
-      HTTP_ADDR: ":8088"
-      # Cloudflare в режиме Full ходит на origin по HTTPS (443),
-      # поэтому приложение дополнительно слушает TLS на :8443.
-      HTTPS_ADDR: ":8443"
-      TLS_CERT_FILE: /certs/cert.pem
-      TLS_KEY_FILE: /certs/key.pem
-      # Каталог, из которого отдаются ACME-челленджи Let's Encrypt.
-      # certbot --webroot кладёт файлы в <webroot>/.well-known/acme-challenge/,
-      # поэтому приложению указываем именно этот подкаталог.
-      ACME_WEBROOT: /acme-webroot/.well-known/acme-challenge
-    # Наружу смотрим через Cloudflare: 80 -> :8088 (HTTP), 443 -> :8443 (HTTPS).
+      HTTP_ADDR: ":8080"
+      # Приложение использует заглушку БД: значение читается, но соединение не создаётся.
+      DATABASE_URL: "${DATABASE_URL:-postgres://stub@localhost:5432/herbarium?sslmode=disable}"
     ports:
-      - "80:8088"
-      - "443:8443"
-    volumes:
-      # Самоподписанный сертификат готовится на хосте (см. README).
-      # Cloudflare в режиме Full принимает self-signed.
-      - /home/dev/certs:/certs:ro
-      # Сюда certbot кладёт файлы для HTTP-01, приложение их отдаёт.
-      - /home/dev/acme:/acme-webroot:ro
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8088/ping"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/ping"]
       interval: 30s
       timeout: 3s
       retries: 3
@@ -37,4 +22,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-

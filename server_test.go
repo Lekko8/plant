@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -19,126 +21,299 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
-// TestRouter — табличные тесты роутера. Сеть не нужна:
-// httptest.NewRecorder() подменяет ResponseWriter, а router.ServeHTTP — весь стек middleware.
-func TestRouter(t *testing.T) {
-	t.Parallel()
+func newTestRouter() chi.Router {
+	return NewRouter(false, newDatabaseStub(""))
+}
 
-	router := NewRouter(false) // без access-лога
+func doJSONRequest(t *testing.T, router http.Handler, method, path, body string) (*http.Response, map[string]any) {
+	t.Helper()
+
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	res := rec.Result()
+	res.Body.Close()
+
+	var payload map[string]any
+	raw := rec.Body.Bytes()
+	if len(raw) > 0 && strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("%s %s: ответ не является JSON: %v; body=%s", method, path, err, raw)
+		}
+	}
+	return res, payload
+}
+
+func assertProcessed(t *testing.T, res *http.Response, payload map[string]any, method, path string) {
+	t.Helper()
+
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("%s %s: status = %d, want 200; payload=%v", method, path, res.StatusCode, payload)
+	}
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("%s %s: Content-Type = %q, want application/json", method, path, ct)
+	}
+	if payload["status"] != "ok" || payload["accepted"] != true || payload["processed"] != true {
+		t.Errorf("%s %s: неожиданный конверт ответа: %v", method, path, payload)
+	}
+	message, _ := payload["message"].(string)
+	if !strings.Contains(message, method+" "+path) || !strings.Contains(message, "принят и обработан") {
+		t.Errorf("%s %s: message = %q", method, path, message)
+	}
+	reqInfo, ok := payload["request"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s %s: нет объекта request: %v", method, path, payload)
+	}
+	if reqInfo["method"] != method || reqInfo["path"] != path || reqInfo["request_id"] == "" {
+		t.Errorf("%s %s: request = %v", method, path, reqInfo)
+	}
+}
+
+func TestRootAndHealthRoutes(t *testing.T) {
+	t.Parallel()
+	router := newTestRouter()
 
 	tests := []struct {
-		name            string
-		method          string
-		path            string
-		wantStatus      int
-		wantBody        string
-		wantContentType string
+		path     string
+		wantKey  string
+		wantVal  string
+		wantCode int
 	}{
-		{
-			name:            "root",
-			method:          http.MethodGet,
-			path:            "/",
-			wantStatus:      http.StatusOK,
-			wantBody:        `"200 OK bro"`,
-			wantContentType: "application/json",
-		},
-		{
-			name:            "ping",
-			method:          http.MethodGet,
-			path:            "/ping",
-			wantStatus:      http.StatusOK,
-			wantBody:        `"status":"ok"`,
-			wantContentType: "application/json",
-		},
-		{
-			name:            "num",
-			method:          http.MethodGet,
-			path:            "/42",
-			wantStatus:      http.StatusOK,
-			wantBody:        `"Получен 42"`,
-			wantContentType: "application/json",
-		},
-		{
-			name:            "num zero",
-			method:          http.MethodGet,
-			path:            "/0",
-			wantStatus:      http.StatusOK,
-			wantBody:        `"Получен 0"`,
-			wantContentType: "application/json",
-		},
-		{
-			name:            "num is not a number",
-			method:          http.MethodGet,
-			path:            "/abc",
-			wantStatus:      http.StatusBadRequest,
-			wantBody:        `"error"`,
-			wantContentType: "application/json",
-		},
-		{
-			name:       "num overflow",
-			method:     http.MethodGet,
-			path:       "/999999999999999999999",
-			wantStatus: http.StatusBadRequest,
-			wantBody:   `"error"`,
-		},
-		{
-			// /{num} ловит любой односегментный путь, поэтому 404 — только для вложенного пути.
-			name:       "unknown route",
-			method:     http.MethodGet,
-			path:       "/nope/nope",
-			wantStatus: http.StatusNotFound,
-		},
-		{
-			name:       "method not allowed",
-			method:     http.MethodPost,
-			path:       "/",
-			wantStatus: http.StatusMethodNotAllowed,
-		},
+		{path: "/", wantKey: "service", wantVal: "online-herbarium-demo", wantCode: http.StatusOK},
+		{path: "/ping", wantKey: "status", wantVal: "ok", wantCode: http.StatusOK},
+		{path: "/health", wantKey: "database", wantVal: "stub", wantCode: http.StatusOK},
 	}
 
 	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.path, func(t *testing.T) {
+			t.Parallel()
+			res, payload := doJSONRequest(t, router, http.MethodGet, tt.path, "")
+			if res.StatusCode != tt.wantCode {
+				t.Fatalf("status = %d, want %d", res.StatusCode, tt.wantCode)
+			}
+			if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("Content-Type = %q", ct)
+			}
+			if payload[tt.wantKey] != tt.wantVal {
+				t.Errorf("%s = %v, want %q", tt.wantKey, payload[tt.wantKey], tt.wantVal)
+			}
+		})
+	}
+}
+
+func TestHerbariumAPIScenario(t *testing.T) {
+	t.Parallel()
+	router := newTestRouter()
+
+	// 1. Описание API и статистика.
+	res, payload := doJSONRequest(t, router, http.MethodGet, "/api/v1", "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1")
+	endpoints, ok := payload["data"].(map[string]any)["endpoints"].([]any)
+	if !ok || len(endpoints) < 10 {
+		t.Errorf("описание API должно содержать список ручек, получено: %v", payload["data"])
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/stats", "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/stats")
+	if payload["data"].(map[string]any)["stub"] != true {
+		t.Error("stats должен явно сообщать о заглушке")
+	}
+
+	// 2. Вид растения: создание, список, карточка, обновление, удаление.
+	speciesBody := `{"latin_name":"Betula pendula","family":"Betulaceae","common_name":"Берёза повислая"}`
+	res, payload = doJSONRequest(t, router, http.MethodPost, "/api/v1/species", speciesBody)
+	assertProcessed(t, res, payload, http.MethodPost, "/api/v1/species")
+	speciesData := payload["data"].(map[string]any)
+	speciesID, _ := speciesData["id"].(string)
+	if !strings.HasPrefix(speciesID, "sp_") {
+		t.Errorf("id вида = %q, want prefix sp_", speciesID)
+	}
+	if speciesData["latin_name"] != "Betula pendula" || speciesData["persisted"] != false {
+		t.Errorf("данные вида = %v", speciesData)
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/species?q=betula", "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/species")
+	speciesList := payload["data"].(map[string]any)
+	if speciesList["items"] == nil || speciesList["filters"].(map[string]any)["q"] != "betula" {
+		t.Errorf("список видов = %v", speciesList)
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/species/"+speciesID, "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/species/"+speciesID)
+	if payload["data"].(map[string]any)["id"] != speciesID {
+		t.Errorf("карточка вида = %v", payload["data"])
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodPatch, "/api/v1/species/"+speciesID, `{"description":"Демо-описание"}`)
+	assertProcessed(t, res, payload, http.MethodPatch, "/api/v1/species/"+speciesID)
+	if payload["data"].(map[string]any)["description"] != "Демо-описание" {
+		t.Errorf("обновление вида = %v", payload["data"])
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodDelete, "/api/v1/species/"+speciesID, "")
+	assertProcessed(t, res, payload, http.MethodDelete, "/api/v1/species/"+speciesID)
+
+	// 3. Образец: создание, список, карточка, обновление.
+	specimenBody := `{"species_id":"` + speciesID + `","collector":"И. Иванов","location":"Лесопарк","status":"collected"}`
+	res, payload = doJSONRequest(t, router, http.MethodPost, "/api/v1/specimens", specimenBody)
+	assertProcessed(t, res, payload, http.MethodPost, "/api/v1/specimens")
+	specimenData := payload["data"].(map[string]any)
+	specimenID, _ := specimenData["id"].(string)
+	if !strings.HasPrefix(specimenID, "spec_") {
+		t.Errorf("id образца = %q, want prefix spec_", specimenID)
+	}
+	if specimenData["collector"] != "И. Иванов" || specimenData["species_id"] != speciesID {
+		t.Errorf("данные образца = %v", specimenData)
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/specimens?species_id="+speciesID+"&status=collected", "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/specimens")
+	filters := payload["data"].(map[string]any)["filters"].(map[string]any)
+	if filters["species_id"] != speciesID || filters["status"] != "collected" {
+		t.Errorf("фильтры образцов = %v", filters)
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/specimens/"+specimenID, "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/specimens/"+specimenID)
+
+	res, payload = doJSONRequest(t, router, http.MethodPatch, "/api/v1/specimens/"+specimenID, `{"status":"identified"}`)
+	assertProcessed(t, res, payload, http.MethodPatch, "/api/v1/specimens/"+specimenID)
+	if payload["data"].(map[string]any)["status"] != "identified" {
+		t.Errorf("обновление образца = %v", payload["data"])
+	}
+
+	// 4. Наблюдения по образцу.
+	obsBody := `{"author":"П. Петров","note":"Листья с характерным опушением","observed_at":"2026-06-01"}`
+	res, payload = doJSONRequest(t, router, http.MethodPost, "/api/v1/specimens/"+specimenID+"/observations", obsBody)
+	assertProcessed(t, res, payload, http.MethodPost, "/api/v1/specimens/"+specimenID+"/observations")
+	obsData := payload["data"].(map[string]any)
+	obsID, _ := obsData["id"].(string)
+	if !strings.HasPrefix(obsID, "obs_") || obsData["specimen_id"] != specimenID {
+		t.Errorf("данные наблюдения = %v", obsData)
+	}
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/specimens/"+specimenID+"/observations", "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/specimens/"+specimenID+"/observations")
+
+	res, payload = doJSONRequest(t, router, http.MethodGet, "/api/v1/specimens/"+specimenID+"/observations/"+obsID, "")
+	assertProcessed(t, res, payload, http.MethodGet, "/api/v1/specimens/"+specimenID+"/observations/"+obsID)
+
+	res, payload = doJSONRequest(t, router, http.MethodDelete, "/api/v1/specimens/"+specimenID, "")
+	assertProcessed(t, res, payload, http.MethodDelete, "/api/v1/specimens/"+specimenID)
+}
+
+func TestAPIValidationAndErrors(t *testing.T) {
+	t.Parallel()
+	router := newTestRouter()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+	}{
+		{name: "species без тела", method: http.MethodPost, path: "/api/v1/species", wantStatus: http.StatusBadRequest},
+		{name: "species битый JSON", method: http.MethodPost, path: "/api/v1/species", body: `{"latin_name":`, wantStatus: http.StatusBadRequest},
+		{name: "species пустой объект", method: http.MethodPost, path: "/api/v1/species", body: `{}`, wantStatus: http.StatusBadRequest},
+		{name: "species пустое имя", method: http.MethodPost, path: "/api/v1/species", body: `{"latin_name":"   "}`, wantStatus: http.StatusBadRequest},
+		{name: "species два объекта", method: http.MethodPost, path: "/api/v1/species", body: `{"latin_name":"A"}{"latin_name":"B"}`, wantStatus: http.StatusBadRequest},
+		{name: "species null", method: http.MethodPost, path: "/api/v1/species", body: `null`, wantStatus: http.StatusBadRequest},
+		{name: "patch species пустой", method: http.MethodPatch, path: "/api/v1/species/sp_1", body: `{}`, wantStatus: http.StatusBadRequest},
+		{name: "patch species пустое имя", method: http.MethodPatch, path: "/api/v1/species/sp_1", body: `{"latin_name":""}`, wantStatus: http.StatusBadRequest},
+		{name: "specimen без species_id", method: http.MethodPost, path: "/api/v1/specimens", body: `{"collector":"A"}`, wantStatus: http.StatusBadRequest},
+		{name: "specimen без collector", method: http.MethodPost, path: "/api/v1/specimens", body: `{"species_id":"sp_1"}`, wantStatus: http.StatusBadRequest},
+		{name: "patch specimen пустой", method: http.MethodPatch, path: "/api/v1/specimens/spec_1", body: `{}`, wantStatus: http.StatusBadRequest},
+		{name: "observation без author", method: http.MethodPost, path: "/api/v1/specimens/spec_1/observations", body: `{"note":"x"}`, wantStatus: http.StatusBadRequest},
+		{name: "observation без note", method: http.MethodPost, path: "/api/v1/specimens/spec_1/observations", body: `{"author":"x"}`, wantStatus: http.StatusBadRequest},
+		{name: "неизвестный путь", method: http.MethodGet, path: "/api/v1/unknown", wantStatus: http.StatusNotFound},
+		{name: "метод не разрешён", method: http.MethodPut, path: "/api/v1/species", wantStatus: http.StatusMethodNotAllowed},
+	}
+
+	for _, tt := range tests {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			req := httptest.NewRequest(tt.method, tt.path, nil)
-			rec := httptest.NewRecorder()
-
-			router.ServeHTTP(rec, req)
-
-			res := rec.Result()
-			defer res.Body.Close()
-
+			res, payload := doJSONRequest(t, router, tt.method, tt.path, tt.body)
 			if res.StatusCode != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", res.StatusCode, tt.wantStatus)
+				t.Fatalf("status = %d, want %d; payload=%v", res.StatusCode, tt.wantStatus, payload)
 			}
-			if tt.wantContentType != "" {
-				if got := res.Header.Get("Content-Type"); got != tt.wantContentType {
-					t.Errorf("Content-Type = %q, want %q", got, tt.wantContentType)
+			if tt.wantStatus != http.StatusNotFound && tt.wantStatus != http.StatusMethodNotAllowed {
+				if payload["status"] != "error" || payload["accepted"] != false || payload["processed"] != false {
+					t.Errorf("ошибка должна возвращать error-конверт: %v", payload)
 				}
-			}
-			if tt.wantBody != "" {
-				body, err := io.ReadAll(res.Body)
-				if err != nil {
-					t.Fatalf("read body: %v", err)
-				}
-				if !strings.Contains(string(body), tt.wantBody) {
-					t.Errorf("body = %q, want to contain %q", body, tt.wantBody)
+				if payload["error"] == "" || payload["error"] == nil {
+					t.Errorf("нет текста ошибки: %v", payload)
 				}
 			}
 		})
 	}
 }
 
-func TestRouterRequestID(t *testing.T) {
+func TestRequestIDHeader(t *testing.T) {
 	t.Parallel()
 
 	rec := httptest.NewRecorder()
-	NewRouter(false).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	newTestRouter().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ping", nil))
 
 	if got := rec.Header().Get("X-Request-Id"); got == "" {
 		t.Error("X-Request-Id header is empty, middleware.RequestID is not wired")
+	}
+}
+
+func TestDatabaseStubHasNoEffect(t *testing.T) {
+	t.Parallel()
+
+	db := newDatabaseStub("postgres://user:pass@example/db")
+	if err := db.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := db.Ping(ctx); err == nil {
+		t.Error("Ping отменённого контекста должен вернуть ошибку")
+	}
+
+	n, err := db.Exec(context.Background(), "INSERT INTO specimens VALUES (1)")
+	if err != nil || n != 0 {
+		t.Errorf("Exec = (%d, %v), want (0, nil)", n, err)
+	}
+	rows, err := db.Query(context.Background(), "SELECT * FROM specimens")
+	if err != nil || len(rows) != 0 {
+		t.Errorf("Query = (%v, %v), want пустой результат", rows, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+func TestNewDemoID(t *testing.T) {
+	t.Parallel()
+	seen := make(map[string]bool)
+	for i := 0; i < 100; i++ {
+		id := newDemoID("sp")
+		if !strings.HasPrefix(id, "sp_") {
+			t.Fatalf("id = %q, want prefix sp_", id)
+		}
+		if seen[id] {
+			t.Fatalf("дубликат id: %q", id)
+		}
+		seen[id] = true
 	}
 }
 
@@ -153,7 +328,7 @@ func TestServeGracefulShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, newHTTPServer(NewRouter(false)), ln)
+		done <- serve(ctx, newHTTPServer(newTestRouter()), ln)
 	}()
 
 	// Без keep-alive, чтобы Shutdown не ждал простаивающие соединения клиента.
@@ -165,13 +340,13 @@ func TestServeGracefulShutdown(t *testing.T) {
 	baseURL := "http://" + ln.Addr().String()
 	waitForServer(t, client, baseURL+"/ping")
 
-	resp, err := client.Get(baseURL + "/")
+	resp, err := client.Get(baseURL + "/ping")
 	if err != nil {
-		t.Fatalf("GET /: %v", err)
+		t.Fatalf("GET /ping: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / status = %d, want %d", resp.StatusCode, http.StatusOK)
+		t.Fatalf("GET /ping status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
 
 	cancel()
@@ -258,9 +433,9 @@ func TestRunServesHTTPAndHTTPS(t *testing.T) {
 	waitForServer(t, httpClient, "http://"+cfg.httpAddr+"/ping")
 	waitForServer(t, httpsClient, "https://"+cfg.httpsAddr+"/ping")
 
-	resp, err := httpsClient.Get("https://" + cfg.httpsAddr + "/ping")
+	resp, err := httpsClient.Post("https://"+cfg.httpsAddr+"/api/v1/species", "application/json", bytes.NewBufferString(`{"latin_name":"Quercus robur"}`))
 	if err != nil {
-		t.Fatalf("GET https /ping: %v", err)
+		t.Fatalf("POST https /api/v1/species: %v", err)
 	}
 	defer resp.Body.Close()
 
@@ -269,6 +444,10 @@ func TestRunServesHTTPAndHTTPS(t *testing.T) {
 	}
 	if resp.TLS == nil {
 		t.Error("соединение не по TLS: resp.TLS == nil")
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"processed":true`) {
+		t.Errorf("ответ по HTTPS не содержит processed=true: %s", body)
 	}
 
 	cancel()
@@ -296,7 +475,7 @@ func TestACMEChallenge(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	withACME(NewRouter(false), dir).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, acmePathPrefix+token, nil))
+	withACME(newTestRouter(), dir).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, acmePathPrefix+token, nil))
 
 	res := rec.Result()
 	defer res.Body.Close()
@@ -319,7 +498,7 @@ func TestACMEDisabled(t *testing.T) {
 	t.Parallel()
 
 	rec := httptest.NewRecorder()
-	withACME(NewRouter(false), "").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, acmePathPrefix+"token", nil))
+	withACME(newTestRouter(), "").ServeHTTP(rec, httptest.NewRequest(http.MethodGet, acmePathPrefix+"token", nil))
 
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
@@ -329,7 +508,7 @@ func TestACMEDisabled(t *testing.T) {
 func TestLoadConfig(t *testing.T) {
 	// t.Setenv несовместим с t.Parallel
 	t.Run("defaults", func(t *testing.T) {
-		for _, key := range []string{"HTTP_ADDR", "HTTPS_ADDR", "TLS_CERT_FILE", "TLS_KEY_FILE", "ACME_WEBROOT"} {
+		for _, key := range []string{"HTTP_ADDR", "HTTPS_ADDR", "TLS_CERT_FILE", "TLS_KEY_FILE", "ACME_WEBROOT", "DATABASE_URL"} {
 			t.Setenv(key, "")
 		}
 
@@ -354,6 +533,7 @@ func TestLoadConfig(t *testing.T) {
 		t.Setenv("TLS_CERT_FILE", "/certs/cert.pem")
 		t.Setenv("TLS_KEY_FILE", "/certs/key.pem")
 		t.Setenv("ACME_WEBROOT", "/acme")
+		t.Setenv("DATABASE_URL", "postgres://stub/db")
 
 		cfg := loadConfig()
 		if cfg.httpAddr != ":9088" || cfg.httpsAddr != ":9443" {
@@ -361,6 +541,9 @@ func TestLoadConfig(t *testing.T) {
 		}
 		if cfg.acmeWebroot != "/acme" {
 			t.Errorf("acmeWebroot = %q, want %q", cfg.acmeWebroot, "/acme")
+		}
+		if cfg.databaseURL != "postgres://stub/db" {
+			t.Errorf("databaseURL = %q", cfg.databaseURL)
 		}
 		if !cfg.tlsEnabled() {
 			t.Error("tlsEnabled() = false, хотя сертификат и ключ заданы")

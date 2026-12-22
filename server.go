@@ -9,19 +9,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/go-chi/render"
 )
 
 const (
 	// Адреса задаются переменными окружения HTTP_ADDR и HTTPS_ADDR.
-	// Наружу смотрим через Cloudflare: 80 -> :8088, 443 -> :8443 (TLS).
-	defaultAddr    = ":8088"
+	defaultAddr    = ":8080"
 	defaultTLSAddr = ":8443"
 
 	// Префикс, по которому Let's Encrypt проверяет владение доменом (HTTP-01).
@@ -35,9 +32,16 @@ const (
 	middlewareTimeout = 10 * time.Second
 )
 
+// version можно переопределить при сборке через -ldflags "-X main.version=...".
+var version = "1.0.0-demo"
+
 // NewRouter собирает роутер и middleware.
 // accessLog выключаем в тестах, чтобы не засорять вывод go test.
-func NewRouter(accessLog bool) chi.Router {
+func NewRouter(accessLog bool, db *databaseStub) chi.Router {
+	if db == nil {
+		db = newDatabaseStub("")
+	}
+
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(requestIDHeader) // удобно искать запрос по X-Request-Id в логах и на клиенте
@@ -45,14 +49,12 @@ func NewRouter(accessLog bool) chi.Router {
 		r.Use(middleware.Logger)
 	}
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.URLFormat)
 	r.Use(middleware.Timeout(middlewareTimeout))
 
-	r.Route("/", func(r chi.Router) {
-		getHandler(r, "/")
-		getPingHandler(r, "/ping")
-		getNumHandler(r, "/{num}")
-	})
+	r.Get("/", rootHandler)
+	r.Get("/ping", pingHandler)
+	r.Get("/health", healthHandler(db))
+	registerAPI(r)
 	return r
 }
 
@@ -86,6 +88,7 @@ type config struct {
 	certFile    string
 	keyFile     string
 	acmeWebroot string
+	databaseURL string
 }
 
 func loadConfig() config {
@@ -95,6 +98,7 @@ func loadConfig() config {
 		certFile:    os.Getenv("TLS_CERT_FILE"),
 		keyFile:     os.Getenv("TLS_KEY_FILE"),
 		acmeWebroot: os.Getenv("ACME_WEBROOT"),
+		databaseURL: os.Getenv("DATABASE_URL"),
 	}
 }
 
@@ -134,9 +138,16 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return fmt.Errorf("listen %q: %w", cfg.httpAddr, err)
 	}
-	slog.Info("🚀 HTTP-сервер запущен", "addr", httpLn.Addr().String())
+	slog.Info("🚀 HTTP-сервер запущен", "addr", httpLn.Addr().String(), "version", version)
 
-	handler := withACME(NewRouter(true), cfg.acmeWebroot)
+	db := newDatabaseStub(cfg.databaseURL)
+	defer func() { _ = db.Close() }()
+	if err := db.Ping(ctx); err != nil {
+		_ = httpLn.Close()
+		return fmt.Errorf("database stub ping: %w", err)
+	}
+
+	handler := withACME(NewRouter(true, db), cfg.acmeWebroot)
 	if cfg.acmeWebroot != "" {
 		slog.Info("🔑 ACME-челленджи отдаются из каталога", "webroot", cfg.acmeWebroot)
 	}
@@ -222,29 +233,4 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func getHandler(r chi.Router, pattern string) {
-	r.Get(pattern, func(w http.ResponseWriter, r *http.Request) {
-		render.JSON(w, r, "200 OK bro")
-	})
-}
-
-func getPingHandler(r chi.Router, pattern string) {
-	r.Get(pattern, func(w http.ResponseWriter, r *http.Request) {
-		render.JSON(w, r, map[string]string{"status": "ok"})
-	})
-}
-
-func getNumHandler(r chi.Router, pattern string) {
-	r.Get(pattern, func(w http.ResponseWriter, r *http.Request) {
-		num, err := strconv.Atoi(chi.URLParam(r, "num"))
-		if err != nil {
-			// render.Status только запоминает код, заголовок пишет следующий render.*
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, map[string]string{"error": "num должен быть целым числом"})
-			return
-		}
-		render.JSON(w, r, fmt.Sprintf("Получен %d", num))
-	})
 }
