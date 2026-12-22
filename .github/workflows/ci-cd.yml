@@ -353,15 +353,39 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+
+          if [ -z "${SSH_HOST:-}" ] || [ -z "${SSH_USER:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ]; then
+            echo "::error::Не заданы обязательные секреты SSH_HOST, SSH_USER или SSH_PRIVATE_KEY"
+            exit 1
+          fi
+          if ! [[ "$SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ]]; then
+            echo "::error::SSH_HOST должен содержать только IP или домен без схемы, пользователя, порта и пробелов"
+            exit 1
+          fi
+          if ! [[ "$SSH_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::SSH_USER содержит недопустимые символы"
+            exit 1
+          fi
+
           mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+          # Убираем возможные CR из ключа, вставленного с Windows-переводом строк.
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
           chmod 600 "$HOME/.ssh/deploy_key"
+          if ! ssh-keygen -y -P "" -f "$HOME/.ssh/deploy_key" >/dev/null 2>&1; then
+            echo "::error::SSH_PRIVATE_KEY не является корректным приватным OpenSSH-ключом без парольной фразы"
+            exit 1
+          fi
 
           PORT="${SSH_PORT:-22}"
           if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
             printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+            echo "ANSIBLE_HOST_KEY_CHECKING=True" >> "$GITHUB_ENV"
+          elif ssh-keyscan -T 10 -p "$PORT" -H "$SSH_HOST" > "$HOME/.ssh/known_hosts" 2>/tmp/ssh-keyscan.err; then
+            echo "ANSIBLE_HOST_KEY_CHECKING=True" >> "$GITHUB_ENV"
           else
-            ssh-keyscan -p "$PORT" -H "$SSH_HOST" > "$HOME/.ssh/known_hosts"
+            echo "::warning::ssh-keyscan не смог получить host key ${SSH_HOST}:${PORT}: $(tr '\n' ' ' < /tmp/ssh-keyscan.err)"
+            : > "$HOME/.ssh/known_hosts"
+            echo "ANSIBLE_HOST_KEY_CHECKING=False" >> "$GITHUB_ENV"
           fi
           chmod 644 "$HOME/.ssh/known_hosts"
 
@@ -387,7 +411,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
-          ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+          ANSIBLE_HOST_KEY_CHECKING="${ANSIBLE_HOST_KEY_CHECKING:-True}" ansible-playbook \
             -i "$RUNNER_TEMP/inventory.ini" \
             --private-key "$HOME/.ssh/deploy_key" \
             ansible/playbook.yml \
@@ -412,7 +436,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
-          ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+          ANSIBLE_HOST_KEY_CHECKING="${ANSIBLE_HOST_KEY_CHECKING:-True}" ansible-playbook \
             -i "$RUNNER_TEMP/inventory.ini" \
             --private-key "$HOME/.ssh/deploy_key" \
             ansible/playbook.yml \
