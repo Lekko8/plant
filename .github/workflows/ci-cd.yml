@@ -145,7 +145,8 @@ jobs:
   # ------------------------------------------------------------------- Тесты
 
   test:
-    name: Unit tests
+    # Имя job должно совпадать с обязательной проверкой Test в ruleset ветки main.
+    name: Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -191,7 +192,8 @@ jobs:
   # ------------------------------------------------- Сборка, E2E и публикация
 
   build:
-    name: Build, E2E and publish image
+    # Имя job должно совпадать с обязательной проверкой Build image в ruleset ветки main.
+    name: Build image
     runs-on: ubuntu-latest
     needs: [sast, sca, secrets, test]
     permissions:
