@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  APP_DOMAIN: lekko8.ydf-studio.com
+  APP_DOMAIN: ${{ vars.APP_DOMAIN }}
   APP_DIR: /opt/apps/lekko8
 
 jobs:
