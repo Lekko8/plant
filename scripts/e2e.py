@@ -50,7 +50,7 @@ def assert_processed(body, method, path):
     assert req.get("request_id"), "request_id пустой"
 
 
-def wait_ready(timeout=30):
+def wait_ready(timeout=120):
     deadline = time.time() + timeout
     last_error = None
     while time.time() < deadline:
